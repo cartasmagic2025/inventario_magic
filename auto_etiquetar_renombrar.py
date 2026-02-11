@@ -3,6 +3,7 @@ import base64
 import time
 import json
 import shutil
+import re
 from pathlib import Path
 from typing import Dict, Any, Optional
 
@@ -30,6 +31,19 @@ SCRYFALL_RATE_LIMIT_SECONDS = 0.12  # ~8 requests/seg
 
 # Extensiones de imagen que vamos a considerar
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".jfif"}
+
+VALID_LANGS = {"es", "en", "pt", "fr", "de", "it", "ja", "ko", "ru", "zhs", "zht"}
+LANG_ALIASES = {
+    "esp": "es",
+    "spa": "es",
+    "eng": "en",
+    "ptbr": "pt",
+    "br": "pt",
+    "jp": "ja",
+    "cn": "zhs",
+    "chs": "zhs",
+    "cht": "zht",
+}
 
 client = OpenAI()
 
@@ -104,6 +118,34 @@ def analyze_image_with_vision(image_path: Path) -> Dict[str, Any]:
         print(f"[ERROR] No se pudo parsear JSON desde visión para {image_path.name}: {e}")
         print("Contenido recibido:\n", raw)
         return {}
+
+
+def normalize_lang_code(lang_raw: str, default: str = "en") -> str:
+    """Normaliza variantes comunes de idioma y cae a default si no es válido."""
+    lang = (lang_raw or "").strip().lower().replace("-", "").replace("_", "")
+    if not lang:
+        return default
+
+    if lang in VALID_LANGS:
+        return lang
+
+    mapped = LANG_ALIASES.get(lang)
+    if mapped:
+        return mapped
+
+    # Caso típico de error de OCR/LLM: "ltr" no es idioma válido para Scryfall.
+    if lang == "ltr":
+        return default
+
+    return default
+
+
+def sanitize_card_name(name: str) -> str:
+    """Limpia ruido de OCR/LLM para mejorar matching en Scryfall y nombres de archivo."""
+    cleaned = (name or "").strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = cleaned.strip(" .,:;\"'`´")
+    return cleaned
 
 
 def fetch_card_from_scryfall(name_detected: str, lang: str) -> Optional[dict]:
@@ -201,6 +243,8 @@ def build_new_filename(card_data: dict, lang_detected: str, is_foil: bool, ext: 
 
     invalid_chars = r'<>:"/\|?*'
     safe_name = "".join("_" if c in invalid_chars else c for c in display_name)
+    # Evitar que guiones rompan el parser del inventario.
+    safe_name = re.sub(r"\s+-\s+", " ", safe_name).strip()
 
     base = f"{safe_name} - {set_code} - {lang_scry} - {cond_segment} - 1"
     candidate = f"{base}{ext}"
@@ -282,8 +326,8 @@ def main():
 
             # 1) Analizar con visión
             vision_data = analyze_image_with_vision(src)
-            name_detected = (vision_data.get("name_detected") or "").strip()
-            lang = (vision_data.get("language") or "en").strip().lower()
+            name_detected = sanitize_card_name(vision_data.get("name_detected") or "")
+            lang = normalize_lang_code(vision_data.get("language") or "en")
             is_foil_raw = vision_data.get("is_foil", False)
 
             # Asegurar bool para is_foil
@@ -305,6 +349,9 @@ def main():
             if not card_data:
                 print(f"[WARN] No se pudo mapear '{name_detected}' en Scryfall, no se copia.")
                 continue
+
+            # Priorizar lang real de Scryfall para evitar errores de visión en idioma.
+            lang = normalize_lang_code(card_data.get("lang") or lang)
 
             # 3) Construir nombre nuevo respetando idioma original y FOIL
             new_filename = build_new_filename(card_data, lang, is_foil, ext, existing_filenames)

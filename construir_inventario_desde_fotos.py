@@ -1,6 +1,7 @@
 import csv
 import os
 import time
+import re
 import requests
 from pathlib import Path
 from typing import Optional, Tuple, Dict, List
@@ -29,6 +30,38 @@ SCRYFALL_RATE_LIMIT_SECONDS = 0.12
 # Extensiones de imagen
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".jfif"}
 
+VALID_LANGS = {"es", "en", "pt", "fr", "de", "it", "ja", "ko", "ru", "zhs", "zht"}
+VALID_CONDITIONS = {"NM", "M", "EX", "SP", "VG", "MP", "PL", "HP"}
+LANG_ALIASES = {
+    "esp": "es",
+    "spa": "es",
+    "eng": "en",
+    "ptbr": "pt",
+    "br": "pt",
+    "jp": "ja",
+    "cn": "zhs",
+    "chs": "zhs",
+    "cht": "zht",
+}
+
+
+def normalize_lang_code(lang_raw: str, default: str = "en") -> str:
+    lang = (lang_raw or "").strip().lower().replace("-", "").replace("_", "")
+    if not lang:
+        return default
+    if lang in VALID_LANGS:
+        return lang
+    mapped = LANG_ALIASES.get(lang)
+    return mapped or default
+
+
+def normalize_condition(cond_raw: str, default: str = "NM") -> str:
+    cond = (cond_raw or "").strip().upper().replace("-", "_").replace(" ", "")
+    cond = cond.replace("FOIL", "").replace("_", "")
+    if not cond:
+        return default
+    return cond if cond in VALID_CONDITIONS else default
+
 
 # ========== FUNCIONES AUXILIARES ==========
 
@@ -47,36 +80,70 @@ def parse_filename(filename: str) -> Tuple[str, Optional[str], str, str, bool, i
         "EX", "VG", etc., con o sin "_FOIL"
     """
     name_only = os.path.splitext(filename)[0]
-    parts = [p.strip() for p in name_only.split("-")]
+    parts = [p.strip() for p in name_only.split(" - ")]
+
+    # Fallback legacy por si el archivo no usa " - " como separador.
+    if len(parts) < 3:
+        parts = [p.strip() for p in name_only.split("-")]
 
     # Defaults
-    name_raw = parts[0] if parts else name_only
+    name_raw = name_only
     set_code = None
     lang = "en"
     condition = "NM"
     is_foil = False
     quantity = 1
 
+    # Parse robusto desde la derecha para no romper nombres con guiones.
     if len(parts) >= 2:
-        set_code = parts[1].strip() or None
-    if len(parts) >= 3:
-        lang_candidate = parts[2].strip().lower()
-        if lang_candidate:
-            lang = lang_candidate
-    if len(parts) >= 4:
-        cond_raw = parts[3].strip().upper()  # ej: NM, NM_FOIL, EX_FOIL
-        if "FOIL" in cond_raw:
-            is_foil = True
-            # Eliminar la parte FOIL y los guiones bajos
-            base_cond = cond_raw.replace("FOIL", "").replace("_", "").strip()
-            condition = base_cond or "NM"
+        if len(parts) >= 5:
+            qty_raw = parts[-1].strip()
+            match = re.search(r"\d+", qty_raw)
+            if match:
+                try:
+                    quantity = max(1, int(match.group(0)))
+                except ValueError:
+                    quantity = 1
+
+            cond_raw = parts[-2].strip().upper()
+            lang_raw = parts[-3].strip()
+            set_raw = parts[-4].strip()
+            name_raw = " - ".join(parts[:-4]).strip() or name_only
+        elif len(parts) == 4:
+            cond_raw = parts[-1].strip().upper()
+            lang_raw = parts[-2].strip()
+            set_raw = parts[-3].strip()
+            name_raw = " - ".join(parts[:-3]).strip() or parts[0]
+        elif len(parts) == 3:
+            cond_raw = "NM"
+            lang_raw = parts[-1].strip()
+            set_raw = parts[-2].strip()
+            name_raw = parts[0].strip() or name_only
         else:
-            condition = cond_raw or "NM"
-    if len(parts) >= 5:
-        try:
-            quantity = int(parts[4].strip())
-        except ValueError:
-            quantity = 1
+            cond_raw = "NM"
+            lang_raw = "en"
+            set_raw = ""
+            name_raw = parts[0].strip() or name_only
+
+        set_code = set_raw or None
+
+        # Si viene invertido (lang en condition o viceversa), lo corregimos.
+        lang_guess = normalize_lang_code(lang_raw, default="")
+        condition_guess = normalize_condition(cond_raw, default="")
+
+        if not lang_guess and (cond_raw or "").lower() in VALID_LANGS:
+            lang_guess = normalize_lang_code(cond_raw, default="en")
+            condition_guess = normalize_condition(lang_raw, default="NM")
+
+        lang = lang_guess or "en"
+
+        cond_source = cond_raw if condition_guess else lang_raw
+        cond_raw_upper = (cond_source or "").upper()
+        if "FOIL" in cond_raw_upper:
+            is_foil = True
+        condition = normalize_condition(cond_source, default="NM")
+    else:
+        name_raw = parts[0].strip() if parts else name_only
 
     return name_raw, set_code, lang, condition, is_foil, quantity
 
