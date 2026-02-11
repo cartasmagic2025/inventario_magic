@@ -546,6 +546,7 @@ def main():
     # 1) Ejecutar scripts de procesamiento
     run_script("auto_etiquetar_renombrar.py")
     run_script("construir_inventario_desde_fotos.py")
+    run_script("validar_inventario.py")
 
     # 2) Cargar inventario
     rows = load_inventory(INVENTORY_CSV)
